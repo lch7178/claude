@@ -176,11 +176,14 @@
     if (b.y < TOP + R) { b.y = TOP + R; b.vy = Math.abs(b.vy); }
     if (b.y > H + R * 2) { b.dead = true; burst(b.x, H - 4, '#e6edf3', 10); return; }
 
-    // 패들: 입사각 = 반사각
+    // 패들: 맞은 위치에 따라 튕기는 각도 결정
     const p = s.paddle;
     if (b.vy > 0 && b.y + R >= PADDLE_Y && b.y - R <= PADDLE_Y + PADDLE_H &&
         b.x >= p.x - p.w / 2 - R && b.x <= p.x + p.w / 2 + R) {
-      b.vy = -b.vy;
+      const rel = Math.max(-1, Math.min(1, (b.x - p.x) / (p.w / 2)));
+      const a = rel * (Math.PI / 3);
+      const sp = Math.hypot(b.vx, b.vy);
+      b.vx = Math.sin(a) * sp; b.vy = -Math.cos(a) * sp;
       b.y = PADDLE_Y - R;
     }
 
