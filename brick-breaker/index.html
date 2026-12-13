@@ -31,6 +31,7 @@
   const DANGER_Y = PADDLE_Y - 50;     // 벽돌이 여기 닿으면 게임 오버
   const R = 7;                        // 공 반지름
   const PICK_R = 9;                   // 공 아이템 반지름
+  const SPACING = 20;                 // 일렬로 따라오는 공 사이 간격(경로 거리)
 
   const COLORS = { 1: '#2dd4bf', 2: '#f59e0b', 3: '#f43f5e' };
 
@@ -43,8 +44,10 @@
       t: 0,
       score: 0,
       paddle: { x: W / 2, w: 84 },
-      balls: [],
-      cells: [],           // {x,y,kind:'brick'|'ball',hp,max}
+      balls: [],           // balls[0] = 선두 공, 나머지는 선두의 경로를 일렬로 따라감
+      trail: [],           // 선두 공의 이동 경로 {x,y,d}
+      D: 0,                // 선두 공의 누적 이동 거리
+      cells: [],          // {x,y,kind:'brick'|'ball',hp,max}
       particles: [],
       floaters: [],
     };
@@ -90,6 +93,9 @@
       const a = (Math.random() - 0.5) * 0.6;
       b.vx = Math.sin(a) * sp; b.vy = -Math.cos(a) * sp; b.stuck = false;
     }
+    const L = state.balls[0];
+    state.D = 0;
+    state.trail = [{ x: L.x, y: L.y, d: 0 }];
     state.mode = 'play';
   }
 
@@ -130,19 +136,28 @@
       spawnRow(minY);
     }
 
-    // 공 이동 (서브스텝)
+    // 선두 공 이동 (서브스텝) — 나머지 공은 선두의 경로를 따라감
     const sp = ballSpeed();
-    for (const b of s.balls) {
-      if (b.stuck) continue;
-      // 속도 보정
+    const b = s.balls[0];
+    if (b && !b.stuck) {
       const cur = Math.hypot(b.vx, b.vy) || 1;
       b.vx *= sp / cur; b.vy *= sp / cur;
       if (Math.abs(b.vy) < sp * 0.25) { b.vy = Math.sign(b.vy || -1) * sp * 0.25; b.vx = (b.vx >= 0 ? 1 : -1) * Math.sqrt(sp * sp - b.vy * b.vy); }
       const steps = Math.ceil(sp * dt / (R * 0.6));
       const h = dt / steps;
-      for (let i = 0; i < steps && !b.dead; i++) stepBall(b, h);
+      for (let i = 0; i < steps && !b.dead; i++) {
+        stepBall(b, h);
+        s.D += sp * h;
+        s.trail.push({ x: b.x, y: b.y, d: s.D });
+      }
+      if (b.dead) promoteLeader();
+      // 오래된 경로 정리
+      const keep = (s.balls.length + 1) * SPACING + 150;
+      let cut = 0;
+      while (cut < s.trail.length - 2 && s.trail[cut + 1].d < s.D - keep) cut++;
+      if (cut) s.trail.splice(0, cut);
+      placeFollowers();
     }
-    s.balls = s.balls.filter(b => !b.dead);
 
     // 게임 오버 판정
     const lowest = s.cells.reduce((m, c) => c.kind === 'brick' ? Math.max(m, c.y + BH) : m, 0);
@@ -161,14 +176,11 @@
     if (b.y < TOP + R) { b.y = TOP + R; b.vy = Math.abs(b.vy); }
     if (b.y > H + R * 2) { b.dead = true; burst(b.x, H - 4, '#e6edf3', 10); return; }
 
-    // 패들
+    // 패들: 입사각 = 반사각
     const p = s.paddle;
     if (b.vy > 0 && b.y + R >= PADDLE_Y && b.y - R <= PADDLE_Y + PADDLE_H &&
         b.x >= p.x - p.w / 2 - R && b.x <= p.x + p.w / 2 + R) {
-      const rel = Math.max(-1, Math.min(1, (b.x - p.x) / (p.w / 2)));
-      const a = rel * (Math.PI / 3);
-      const sp = Math.hypot(b.vx, b.vy);
-      b.vx = Math.sin(a) * sp; b.vy = -Math.cos(a) * sp;
+      b.vy = -b.vy;
       b.y = PADDLE_Y - R;
     }
 
@@ -177,16 +189,7 @@
       const c = s.cells[i];
       if (c.y + BH < TOP) continue;
       if (c.kind === 'ball') {
-        const cx = c.x + BW / 2, cy = c.y + BH / 2;
-        if ((b.x - cx) ** 2 + (b.y - cy) ** 2 <= (R + PICK_R) ** 2) {
-          s.cells.splice(i, 1); i--;
-          const a = (Math.random() - 0.5) * 1.4 + (Math.random() < 0.5 ? 0 : Math.PI);
-          const sp = ballSpeed();
-          s.balls.push(newBall(cx, cy, Math.sin(a) * sp, -Math.cos(a) * sp));
-          s.score += 5;
-          burst(cx, cy, '#a5b4fc', 14);
-          floater(cx, cy, '+1 공', '#a5b4fc');
-        }
+        if (touchesPickup(b, c)) { eatPickup(c); i--; }
         continue;
       }
       const nx = Math.max(c.x, Math.min(b.x, c.x + BW));
@@ -205,18 +208,95 @@
         b.y += b.y < c.y + BH / 2 ? -oy : oy;
       }
 
-      c.hp--;
-      c.flash = 1;
-      s.score += 10;
-      if (c.hp <= 0) {
-        s.cells.splice(i, 1);
-        s.score += c.max * 15;
-        burst(c.x + BW / 2, c.y + BH / 2, COLORS[c.max], 16);
-      } else {
-        burst(b.x, b.y, COLORS[c.max], 4);
-      }
+      damage(c, b);
       break; // 한 스텝에 한 번만
     }
+  }
+
+  function damage(c, b) {
+    const s = state;
+    c.hp--;
+    c.flash = 1;
+    s.score += 10;
+    if (c.hp <= 0) {
+      const i = s.cells.indexOf(c);
+      if (i >= 0) s.cells.splice(i, 1);
+      s.score += c.max * 15;
+      burst(c.x + BW / 2, c.y + BH / 2, COLORS[c.max], 16);
+    } else {
+      burst(b.x, b.y, COLORS[c.max], 4);
+    }
+  }
+
+  function touchesPickup(b, c) {
+    const cx = c.x + BW / 2, cy = c.y + BH / 2;
+    return (b.x - cx) ** 2 + (b.y - cy) ** 2 <= (R + PICK_R) ** 2;
+  }
+
+  // 공 아이템: 줄의 맨 끝에 공 하나 추가 (같은 경로를 따라 일렬로 이동)
+  function eatPickup(c) {
+    const s = state;
+    s.cells.splice(s.cells.indexOf(c), 1);
+    const pos = trailAt(s.D - s.balls.length * SPACING);
+    s.balls.push(newBall(pos.x, pos.y, 0, 0));
+    s.score += 5;
+    const cx = c.x + BW / 2, cy = c.y + BH / 2;
+    burst(cx, cy, '#a5b4fc', 14);
+    floater(cx, cy, '+1 공', '#a5b4fc');
+  }
+
+  // 경로상 누적거리 d 지점의 좌표
+  function trailAt(d) {
+    const t = state.trail;
+    if (d <= t[0].d) return { x: t[0].x, y: t[0].y };
+    for (let i = t.length - 1; i > 0; i--) {
+      const a = t[i - 1], b = t[i];
+      if (a.d <= d) {
+        if (d >= b.d) return { x: b.x, y: b.y };
+        const f = (d - a.d) / (b.d - a.d);
+        return { x: a.x + (b.x - a.x) * f, y: a.y + (b.y - a.y) * f };
+      }
+    }
+    return { x: t[0].x, y: t[0].y };
+  }
+
+  // 따라오는 공 배치 + 벽돌/아이템 충돌 (경로는 바꾸지 않음)
+  function placeFollowers() {
+    const s = state;
+    for (let k = 1; k < s.balls.length; k++) {
+      const b = s.balls[k];
+      const pos = trailAt(s.D - k * SPACING);
+      b.x = pos.x; b.y = pos.y;
+      const touching = new Set();
+      for (const c of [...s.cells]) {
+        if (c.y + BH < TOP) continue;
+        if (c.kind === 'ball') { if (touchesPickup(b, c)) eatPickup(c); continue; }
+        const nx = Math.max(c.x, Math.min(b.x, c.x + BW));
+        const ny = Math.max(c.y, Math.min(b.y, c.y + BH));
+        if ((b.x - nx) ** 2 + (b.y - ny) ** 2 > R * R) continue;
+        touching.add(c);
+        if (!b.touch || !b.touch.has(c)) damage(c, b);
+      }
+      b.touch = touching;
+    }
+  }
+
+  // 선두 공을 놓치면 바로 뒤 공이 선두가 되어 스스로 움직임
+  function promoteLeader() {
+    const s = state;
+    s.balls.shift();
+    if (!s.balls.length) return;
+    const sp = ballSpeed();
+    const nd = s.D - SPACING;
+    const p = trailAt(nd), q = trailAt(nd - 6);
+    let dx = p.x - q.x, dy = p.y - q.y;
+    const len = Math.hypot(dx, dy) || 1;
+    if (len < 0.5) { dx = 0; dy = 1; }
+    const L = s.balls[0];
+    L.x = p.x; L.y = p.y; L.vx = dx / len * sp; L.vy = dy / len * sp; L.touch = null;
+    while (s.trail.length > 1 && s.trail[s.trail.length - 1].d > nd) s.trail.pop();
+    s.trail.push({ x: p.x, y: p.y, d: nd });
+    s.D = nd;
   }
 
   function gameOver() {
